@@ -1,6 +1,7 @@
 // The guest's resolver, answered from the host where possible and relayed
 // upstream where not.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ use serde_json::Value;
 use super::SlirpBackend;
 use super::frames::{GW_IP, IP_PROTO_UDP, make_ip_frame, make_udp_payload};
 use crate::trace::{Tracer, format_address};
+use crate::virtio::network_policy::{BlockedStage, NetworkPolicy, record_blocked};
 
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 const QTYPE_A: u16 = 1;
@@ -47,7 +49,28 @@ impl SlirpBackend {
         src_ip: [u8; 4],
         src_port: u16,
     ) {
+        if self.policy.is_restricted() {
+            let Some(question) = parse_question(query) else {
+                return;
+            };
+
+            if !self.policy.allows_host(&question.hostname) {
+                record_blocked(
+                    self.tracer.as_ref(),
+                    BlockedStage::Dns,
+                    Some(&question.hostname),
+                    None,
+                    None,
+                );
+                let refusal = build_reply(query, &question, &[], RCODE_NXDOMAIN);
+                trace_reply(self.tracer.as_ref(), &refusal);
+                self.reply_to_guest(&guest_mac, &src_ip, src_port, &refusal);
+                return;
+            }
+        }
+
         if let Some(reply) = answer_from_host(query) {
+            remember_answers(&self.policy, &mut self.resolved_addresses, &reply);
             trace_reply(self.tracer.as_ref(), &reply);
             self.reply_to_guest(&guest_mac, &src_ip, src_port, &reply);
             return;
@@ -71,6 +94,7 @@ impl SlirpBackend {
             let mut buf = [0u8; 2048];
 
             if let Ok((n, _)) = request.sock.recv_from(&mut buf) {
+                remember_answers(&self.policy, &mut self.resolved_addresses, &buf[..n]);
                 trace_reply(self.tracer.as_ref(), &buf[..n]);
                 let reply = make_udp_payload(53, request.src_port, &buf[..n]);
                 self.rx_pending.push_back(make_ip_frame(
@@ -238,6 +262,20 @@ fn ipv4_answers(reply: &[u8], question_end: usize) -> Vec<[u8; 4]> {
     }
 
     answers
+}
+
+fn remember_answers(policy: &NetworkPolicy, resolved: &mut HashSet<[u8; 4]>, reply: &[u8]) {
+    if !policy.is_restricted() {
+        return;
+    }
+    let Some(question) = parse_question(reply) else {
+        return;
+    };
+    if !policy.allows_host(&question.hostname) {
+        return;
+    }
+
+    resolved.extend(ipv4_answers(reply, question.question_end));
 }
 
 fn trace_reply(tracer: Option<&Tracer>, reply: &[u8]) {

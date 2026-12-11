@@ -9,6 +9,7 @@ import type { NetworkBackendName, NetworkCapabilities } from "./net/capabilities
 import type { ExecutorTransport } from "./transport/types.js";
 import type { EnvVar } from "./env.js";
 import type { SecretBinding } from "./secrets.js";
+import type { WireNetworkPolicy } from "./network.js";
 import type { MountEntry } from "./mounts.js";
 import type { WireTraceOptions } from "./trace.js";
 import type {
@@ -96,6 +97,7 @@ export class SandboxRuntime {
         mounts: MountEntry[] = [],
         env: EnvVar[] = [],
         secrets: SecretBinding[] = [],
+        network: WireNetworkPolicy = { allow: undefined },
     ): Promise<bigint> {
         return this.#transport.call<bigint>({
             kind: "session-start",
@@ -105,6 +107,7 @@ export class SandboxRuntime {
             mounts,
             env,
             secrets,
+            network,
         });
     }
 
@@ -162,6 +165,7 @@ export class SandboxRuntime {
         mounts: MountEntry[] = [],
         env: EnvVar[] = [],
         secrets: SecretBinding[] = [],
+        network: WireNetworkPolicy = { allow: undefined },
     ): Promise<bigint> {
         return this.#transport.call<bigint>(
             {
@@ -173,6 +177,7 @@ export class SandboxRuntime {
                 mounts,
                 env,
                 secrets,
+                network,
             },
             [deltaBytes],
         );

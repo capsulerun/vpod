@@ -3,6 +3,7 @@ use machine::cow_ram::CowRam;
 use machine::machine_bus::MachineBus;
 use machine::snapshot;
 use machine::virtio::fs::Mount;
+use machine::virtio::network_policy::NetworkPolicy;
 use machine::virtio::secrets::SecretBinding;
 use riscv_core::Hart;
 use std::io::{BufReader, Read};
@@ -127,9 +128,10 @@ pub fn _bus_from_base(
     mounts: &[MountArg],
     capture_tx: bool,
     secrets: Vec<SecretBinding>,
+    network_policy: NetworkPolicy,
 ) -> (MachineBus, Hart) {
     let mut bus = MachineBus::new(ram_size, base.clone_shared());
-    bus.attach_net_with_secrets(secrets);
+    bus.attach_net_with(secrets, network_policy);
     bus.attach_fs(vec![]);
 
     let mut hart = Hart::new(0x1000);

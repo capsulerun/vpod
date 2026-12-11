@@ -15,6 +15,7 @@ export {
 
 export type { EnvSpec, EnvVar } from "./env.js";
 export type { SecretBinding, SecretSpec, SecretsSpec } from "./secrets.js";
+export type { NetworkPolicySpec, NetworkSpec } from "./network.js";
 export type { MountEntry, MountSpec } from "./mounts.js";
 
 export { Trace, TraceRecorder } from "./trace.js";

@@ -14,6 +14,7 @@ use super::frames::{
 };
 use crate::trace::{HttpObserver, Tracer, format_address};
 use crate::virtio::https_gateway::HttpsGateway;
+use crate::virtio::network_policy::{BlockedStage, HostCheck, record_blocked};
 
 const HTTPS_PORT: u16 = 443;
 const MSS: usize = 1460;
@@ -550,9 +551,23 @@ impl SlirpBackend {
         let host_ip = to_guest.src_ip;
         let host_port = to_guest.src_port;
 
+        if !self.allows_address(host_ip) {
+            record_blocked(
+                self.tracer.as_ref(),
+                BlockedStage::Tcp,
+                None,
+                Some(host_ip),
+                Some(host_port),
+            );
+            return None;
+        }
+
         if let Some(ctx) = self.tls.as_ref().filter(|_| host_port == HTTPS_PORT) {
             let mut gateway = HttpsGateway::new(ctx, host_ip);
             gateway.carry_secrets(self.secrets.clone());
+            if self.policy.is_restricted() {
+                gateway.check_hosts(HostCheck::new(self.policy.clone(), self.tracer.clone()));
+            }
             if let Some(tracer) = self
                 .tracer
                 .as_ref()

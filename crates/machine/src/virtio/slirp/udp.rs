@@ -10,6 +10,7 @@ use super::frames::{
     u16be,
 };
 use crate::trace::format_address;
+use crate::virtio::network_policy::{BlockedStage, record_blocked};
 
 const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
@@ -69,6 +70,17 @@ impl SlirpBackend {
         dst_port: u16,
         data: &[u8],
     ) {
+        if !self.allows_address(dst_ip) {
+            record_blocked(
+                self.tracer.as_ref(),
+                BlockedStage::Udp,
+                None,
+                Some(dst_ip),
+                Some(dst_port),
+            );
+            return;
+        }
+
         let key = UdpKey {
             src_port,
             dst_ip,

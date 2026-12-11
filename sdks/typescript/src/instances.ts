@@ -8,6 +8,8 @@ export interface InstanceRecord {
     savedAt: number;
     byteLength: number;
     engineSha256?: string;
+    /** The hosts the sandbox was limited to when it was suspended. Absent when it was not limited. */
+    networkAllow?: string[];
 }
 
 export interface SuspendedInstance {
@@ -15,6 +17,8 @@ export interface SuspendedInstance {
     snapshotId: string;
     delta: Uint8Array;
     engineSha256?: string;
+    /** Carried into `Sandbox.resume` unless its options set `network`. */
+    networkAllow?: string[];
 }
 
 export class InstanceStore {
@@ -39,7 +43,12 @@ export class InstanceStore {
         return new InstanceStore(await SnapshotStore.open());
     }
 
-    async save(snapshotId: string, delta: Uint8Array, engineSha256?: string): Promise<string> {
+    async save(
+        snapshotId: string,
+        delta: Uint8Array,
+        engineSha256?: string,
+        networkAllow?: string[],
+    ): Promise<string> {
         const id = crypto.randomUUID();
         await this.#store.write(`${id}.delta`, delta);
 
@@ -50,6 +59,7 @@ export class InstanceStore {
             savedAt: Date.now(),
             byteLength: delta.byteLength,
             ...(engineSha256 === undefined ? {} : { engineSha256 }),
+            ...(networkAllow === undefined ? {} : { networkAllow }),
         });
         await this.#writeManifest(manifest);
 
@@ -72,7 +82,13 @@ export class InstanceStore {
             );
         }
 
-        return { id, snapshotId: record.snapshotId, delta, engineSha256: record.engineSha256 };
+        return {
+            id,
+            snapshotId: record.snapshotId,
+            delta,
+            engineSha256: record.engineSha256,
+            networkAllow: record.networkAllow,
+        };
     }
 
     async list(): Promise<InstanceRecord[]> {

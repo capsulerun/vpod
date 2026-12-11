@@ -14,6 +14,7 @@ import type { ComponentModule } from "../worker/component-imports.js";
 import type { ExecutorTransport } from "../transport/types.js";
 import type { EnvVar } from "../env.js";
 import type { SecretBinding } from "../secrets.js";
+import type { WireNetworkPolicy } from "../network.js";
 import type { MountEntry } from "../mounts.js";
 import type { ExecutionResult, WorkerCall } from "../worker/protocol.js";
 import type { WireTraceOptions } from "../trace.js";
@@ -44,6 +45,7 @@ interface Executor {
         mounts: MountEntry[],
         env: EnvVar[],
         secrets: SecretBinding[],
+        network: WireNetworkPolicy,
     ): bigint;
     sessionExec(handle: bigint, code: string, timeout: bigint | undefined): ExecutionResult;
     sessionExecSlice(
@@ -65,6 +67,7 @@ interface Executor {
         mounts: MountEntry[],
         env: EnvVar[],
         secrets: SecretBinding[],
+        network: WireNetworkPolicy,
     ): bigint;
     sessionTraceStart?(handle: bigint, options: WireTraceOptions): void;
     sessionTraceDrain?(handle: bigint, maxBytes: number): string;
@@ -161,6 +164,7 @@ export class NodeDispatcher {
                     hostMounts(call.mounts),
                     call.env,
                     call.secrets,
+                    call.network,
                 );
 
             case "session-exec":
@@ -220,6 +224,7 @@ export class NodeDispatcher {
                         hostMounts(call.mounts),
                         call.env,
                         call.secrets,
+                        call.network,
                     );
                 } finally {
                     await rm(path, { force: true });
