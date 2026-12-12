@@ -5,6 +5,7 @@
 import { parsePreamble } from "./preamble.js";
 import { RingWriter } from "./ring.js";
 import {
+    isConnectionOrigin,
     parseRequest,
     serializeResponse,
     serializeTransportError,
@@ -292,6 +293,18 @@ export class FetchDriver {
         }
 
         const fetchable = toFetchable(request, host, port, secure);
+
+        if (!isConnectionOrigin(fetchable.url, host, port, secure)) {
+            await this.#writeAll(
+                connection,
+                serializeTransportError(
+                    `refused ${fetchable.url} on a connection to ${host}:${port}: ` +
+                        `a connection reaches only the host it was opened to`,
+                ),
+            );
+            connection.writer.end();
+            return;
+        }
 
         const abort = new AbortController();
         const timeoutMilliseconds =
