@@ -1,9 +1,10 @@
 use crate::api::session::SESSION_MANAGER;
 use crate::exports::vpod::sandbox::executor::{
-    EnvVar, ExecMode, ExecutionResult, Guest, MountEntry, SecretBinding as WitSecret, SliceOutput,
-    TraceOptions,
+    EnvVar, ExecMode, ExecutionResult, Guest, MountEntry, NetworkPolicy as WitNetworkPolicy,
+    SecretBinding as WitSecret, SliceOutput, TraceOptions,
 };
 use crate::vm;
+use machine::virtio::network_policy::NetworkPolicy;
 use machine::virtio::secrets::SecretBinding;
 
 fn env_pairs(env: Vec<EnvVar>) -> Result<Vec<(String, String)>, String> {
@@ -66,6 +67,7 @@ impl Guest for Executor {
         mounts: Vec<MountEntry>,
         env: Vec<EnvVar>,
         secrets: Vec<WitSecret>,
+        network: WitNetworkPolicy,
     ) -> Result<u64, String> {
         let mount_args: Vec<vm::MountArg> = mounts
             .into_iter()
@@ -77,10 +79,19 @@ impl Guest for Executor {
             .collect();
 
         let (placeholders, bindings) = split_secrets(secrets)?;
+        let network_policy = NetworkPolicy::from_allow_list(network.allow)?;
         let mut env = env_pairs(env)?;
         env.extend(placeholders);
 
-        SESSION_MANAGER.start_session(snapshot_path, command, prompt, mount_args, env, bindings)
+        SESSION_MANAGER.start_session(
+            snapshot_path,
+            command,
+            prompt,
+            mount_args,
+            env,
+            bindings,
+            network_policy,
+        )
     }
 
     fn session_exec(
@@ -129,6 +140,7 @@ impl Guest for Executor {
         mounts: Vec<MountEntry>,
         env: Vec<EnvVar>,
         secrets: Vec<WitSecret>,
+        network: WitNetworkPolicy,
     ) -> Result<u64, String> {
         let delta = std::fs::read(&delta_path)
             .map_err(|e| format!("failed to read delta from {delta_path}: {e}"))?;
@@ -143,6 +155,7 @@ impl Guest for Executor {
             .collect();
 
         let (placeholders, bindings) = split_secrets(secrets)?;
+        let network_policy = NetworkPolicy::from_allow_list(network.allow)?;
         let mut env = env_pairs(env)?;
         env.extend(placeholders);
 
@@ -154,6 +167,7 @@ impl Guest for Executor {
             mount_args,
             env,
             bindings,
+            network_policy,
         )
     }
 

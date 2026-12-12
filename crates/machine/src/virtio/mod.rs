@@ -3,6 +3,7 @@ pub mod console;
 pub mod fs;
 pub mod https_gateway;
 pub mod net;
+pub mod network_policy;
 pub mod secrets;
 pub mod slirp;
 pub mod tls_proxy;

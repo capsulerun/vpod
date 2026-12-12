@@ -24,6 +24,7 @@ import { defaultStore } from "./snapshots/index.js";
 import { resolveRegistryUrl } from "./snapshots/registry.js";
 import { envVars, type EnvSpec, type EnvVar } from "./env.js";
 import { secretBindings, type SecretBinding, type SecretsSpec } from "./secrets.js";
+import { networkAllowList, wireNetworkPolicy, type NetworkSpec } from "./network.js";
 import { mountEntries, type MountEntry, type MountSpec } from "./mounts.js";
 import {
     TRACE_NOT_SUPPORTED,
@@ -55,7 +56,11 @@ export type SandboxTier = "image" | BundledTier;
 
 export interface SandboxOptions extends SandboxRuntimeOptions {
     snapshot?: SnapshotSource;
-    network?: boolean;
+    /**
+     * `true` or left out: the guest may reach any host. `{ allow: [...] }`: only
+     * those hosts. `false` or `{ allow: [] }`: none.
+     */
+    network?: NetworkSpec;
     registryUrl?: string;
     apiKey?: string;
     corsProxy?: string;
@@ -79,6 +84,14 @@ interface ImageEngine {
 }
 
 const SLICE_NANOS = 100_000_000n;
+
+/** Whether to bring up a browser network backend: true insists, undefined takes one if available. */
+function backendWanted(network: NetworkSpec | undefined, allow: string[] | null): boolean | undefined {
+    if (allow !== null) {
+        return allow.length > 0;
+    }
+    return network === true ? true : undefined;
+}
 
 const yieldToEventLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -455,6 +468,7 @@ export class Sandbox {
     readonly #mounts: MountEntry[];
     readonly #env: EnvVar[];
     readonly #secrets: SecretBinding[];
+    readonly #networkAllow: string[] | null;
     #sessionHandle: bigint | null = null;
 
     private constructor(
@@ -466,6 +480,7 @@ export class Sandbox {
         mounts: MountEntry[] = [],
         env: EnvVar[] = [],
         secrets: SecretBinding[] = [],
+        networkAllow: string[] | null = null,
     ) {
         this.#runtime = runtime;
         this.#snapshotPath = snapshotPath;
@@ -474,6 +489,7 @@ export class Sandbox {
         this.#mounts = mounts;
         this.#env = env;
         this.#secrets = secrets;
+        this.#networkAllow = networkAllow;
         this.commands = new Commands(this);
         this.code = new Code(this);
         this.trace = new TraceRecorder(trace, async (maxBytes) =>
@@ -651,13 +667,18 @@ export class Sandbox {
         const mounts = mountEntries(options.mounts);
         const env = envVars(options.env);
         const secrets = secretBindings(options.secrets);
+        const networkAllow = networkAllowList(options.network);
         const snapshot = options.snapshot ?? DEFAULT_SNAPSHOT;
         const cachedEngine =
             typeof snapshot === "string" ? await Sandbox.#cachedImageEngine(options, snapshot) : null;
         const { runtime, imageEngine } = await Sandbox.#startRuntime(options, cachedEngine);
         await Sandbox.#requireTraceSupport(runtime, trace);
 
-        await Sandbox.#connectNetwork(runtime, options.network, options.corsProxy);
+        await Sandbox.#connectNetwork(
+            runtime,
+            backendWanted(options.network, networkAllow),
+            options.corsProxy,
+        );
 
         const mounted = await Sandbox.#mount(
             runtime,
@@ -674,6 +695,7 @@ export class Sandbox {
             mounts,
             env,
             secrets,
+            networkAllow,
         );
     }
 
@@ -781,6 +803,7 @@ export class Sandbox {
                 this.#mounts,
                 this.#env,
                 this.#secrets,
+                wireNetworkPolicy(this.#networkAllow),
             );
             await this.#startTrace(this.#sessionHandle);
         }
@@ -805,7 +828,12 @@ export class Sandbox {
     async suspendToOpfs(): Promise<string> {
         const delta = await this.suspend();
         const store = await InstanceStore.open();
-        return store.save(this.#snapshotId, delta, this.#imageEngineSha256 ?? undefined);
+        return store.save(
+            this.#snapshotId,
+            delta,
+            this.#imageEngineSha256 ?? undefined,
+            this.#networkAllow ?? undefined,
+        );
     }
 
     static async resume(
@@ -821,6 +849,10 @@ export class Sandbox {
         const mounts = mountEntries(options.mounts);
         const env = envVars(options.env);
         const secrets = secretBindings(options.secrets);
+        const networkAllow =
+            options.network === undefined
+                ? (resolved.networkAllow ?? null)
+                : networkAllowList(options.network);
         const snapshot = options.snapshot ?? resolved.snapshotId;
         let wanted: ImageEngine | null;
         if (resolved.engineSha256 !== undefined) {
@@ -841,7 +873,11 @@ export class Sandbox {
         }
 
         await Sandbox.#requireTraceSupport(runtime, trace);
-        await Sandbox.#connectNetwork(runtime, options.network, options.corsProxy);
+        await Sandbox.#connectNetwork(
+            runtime,
+            backendWanted(options.network, networkAllow),
+            options.corsProxy,
+        );
 
         const mounted = await Sandbox.#mount(
             runtime,
@@ -859,6 +895,7 @@ export class Sandbox {
             mounts,
             env,
             secrets,
+            networkAllow,
         );
         const delta = resolved.delta.slice();
         sandbox.#sessionHandle = await runtime.sessionResume(
@@ -869,6 +906,7 @@ export class Sandbox {
             mounts,
             env,
             secrets,
+            wireNetworkPolicy(networkAllow),
         );
         await sandbox.#startTrace(sandbox.#sessionHandle);
 

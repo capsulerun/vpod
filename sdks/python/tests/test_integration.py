@@ -1278,6 +1278,55 @@ def test_a_secret_needs_a_value():
         Sandbox.create(secrets={"K": {"value": "", "hosts": ["api.example.com"]}})
 
 
+_FETCH = "wget -q -T 20 -O /dev/null {url} && echo REACHED || echo REFUSED"
+
+
+def _reaches(sbx, url: str) -> bool:
+    output = sbx.commands.run(_FETCH.format(url=url), timeout=90).stdout
+    assert "REACHED" in output or "REFUSED" in output, output
+    return "REACHED" in output
+
+
+def test_an_allow_list_lets_the_guest_reach_only_its_hosts():
+    with Sandbox.create(network={"allow": ["pypi.org"]}) as sbx:
+        assert _reaches(sbx, "https://pypi.org/simple/six/")
+        assert not _reaches(sbx, "https://example.com/")
+        assert not _reaches(sbx, "http://example.com/")
+        assert not _reaches(sbx, "http://1.1.1.1/")
+
+        lookup = sbx.commands.run("nslookup example.com 2>&1; true").stdout
+        assert "NXDOMAIN" in lookup, lookup
+
+
+def test_network_false_reaches_nothing():
+    with Sandbox.create(network=False) as sbx:
+        assert not _reaches(sbx, "https://pypi.org/simple/six/")
+        assert not _reaches(sbx, "http://1.1.1.1/")
+
+
+def test_a_refusal_is_recorded_in_the_trace():
+    with Sandbox.create(network={"allow": ["pypi.org"]}, trace={"network": True}) as sbx:
+        result = sbx.commands.run(_FETCH.format(url="https://example.com/"), timeout=90)
+
+    blocked = [event for event in result.trace.events if event["kind"] == "net.blocked"]
+    assert any(
+        event["stage"] == "dns" and event["host"] == "example.com" for event in blocked
+    ), blocked
+
+
+def test_the_allow_list_survives_suspend_and_resume():
+    sbx = Sandbox.create(network={"allow": ["pypi.org"]})
+    try:
+        sbx.commands.run("true")
+        instance_id = sbx.suspend()
+    finally:
+        sbx.close()
+
+    with Sandbox.resume(instance_id) as resumed:
+        assert _reaches(resumed, "https://pypi.org/simple/six/")
+        assert not _reaches(resumed, "https://example.com/")
+
+
 def test_network_tracing_records_what_a_request_carried():
     body = '{"model":"claude","prompt":"hello"}'
 

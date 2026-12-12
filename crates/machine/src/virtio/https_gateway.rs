@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use rustls::ClientConfig;
 use std::sync::Arc;
 
+use super::network_policy::HostCheck;
 use super::secrets::{SecretBinding, Substitution};
 use super::tls_proxy::{Timing, TlsContext, TlsProxy};
 use super::upstream::{PREAMBLE_PREFIX, Upstream, UpstreamMode, UpstreamStatus};
@@ -27,6 +28,7 @@ pub struct HttpsGateway {
     timing: Option<Timing>,
     tracer: Option<Tracer>,
     secrets: Vec<SecretBinding>,
+    host_check: HostCheck,
 }
 
 impl HttpsGateway {
@@ -39,11 +41,16 @@ impl HttpsGateway {
             timing: Timing::new(),
             tracer: None,
             secrets: Vec::new(),
+            host_check: HostCheck::default(),
         }
     }
 
     pub fn carry_secrets(&mut self, secrets: Vec<SecretBinding>) {
         self.secrets = secrets;
+    }
+
+    pub fn check_hosts(&mut self, host_check: HostCheck) {
+        self.host_check = host_check;
     }
 
     pub fn observe_http(&mut self, tracer: Tracer) {
@@ -68,6 +75,7 @@ impl HttpsGateway {
             timing: None,
             tracer: None,
             secrets: Vec::new(),
+            host_check: HostCheck::default(),
         }
     }
 
@@ -144,6 +152,7 @@ impl HttpsGateway {
                     }
 
                     proxy.carry_secrets(std::mem::take(&mut self.secrets));
+                    proxy.check_hosts(std::mem::take(&mut self.host_check));
                     proxy.push_from_guest(&buffered);
                     self.state = GatewayState::Tls(Box::new(proxy));
                 }
@@ -175,6 +184,10 @@ impl HttpsGateway {
             log::warn!("https_gateway: malformed preamble line");
             return;
         };
+
+        if !self.host_check.admits(&host, self.dst_ip, port) {
+            return;
+        }
 
         if let Some(t) = &mut self.timing {
             t.mark(&format!(
@@ -370,9 +383,19 @@ mod tests {
         spawn_test_upstream, spawn_test_upstream_rst, spawn_test_upstream_streaming,
     };
     use super::*;
+    use crate::trace::TraceOptions;
+    use crate::virtio::network_policy::NetworkPolicy;
     use std::time::Duration;
 
     const UPSTREAM_REPLY: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    fn checking(hosts: &[&str], tracer: Option<Tracer>) -> HostCheck {
+        let policy = NetworkPolicy::from_allow_list(Some(
+            hosts.iter().map(|host| host.to_string()).collect(),
+        ))
+        .unwrap();
+        HostCheck::new(policy, tracer)
+    }
 
     fn drain(gateway: &mut HttpsGateway, into: &mut Vec<u8>) {
         let mut buf = [0u8; 16384];
@@ -671,6 +694,65 @@ mod tests {
         assert_eq!(parse_preamble(b"VPOD-CONNECT  443\n"), None);
         assert_eq!(parse_preamble(b"VPOD-CONNECT a b c\n"), None);
         assert_eq!(parse_preamble(b"GET / HTTP/1.0\n"), None);
+    }
+
+    #[test]
+    fn a_preamble_host_off_the_allow_list_never_reaches_an_upstream() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let ctx = TlsContext::new().unwrap();
+        let tracer = Tracer::new(TraceOptions::default());
+        let mut gateway =
+            HttpsGateway::new_test(&ctx, [127, 0, 0, 1], client_config_trusting(ca_cert_pem()));
+        gateway.check_hosts(checking(&["pypi.org"], Some(tracer.clone())));
+
+        let wire = format!("VPOD-CONNECT localhost {port}\nGET / HTTP/1.0\r\n\r\n");
+        gateway.push_from_guest(wire.as_bytes());
+
+        assert!(
+            gateway.failed(),
+            "the refused preamble left the gateway open"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "a refused host was still dialled"
+        );
+
+        let event: serde_json::Value = serde_json::from_slice(&tracer.drain(usize::MAX)).unwrap();
+        assert_eq!(event["kind"], "net.blocked");
+        assert_eq!(event["stage"], "https");
+        assert_eq!(event["host"], "localhost");
+        assert_eq!(event["port"], port);
+    }
+
+    #[test]
+    fn a_preamble_host_on_the_allow_list_is_bridged() {
+        let (port, up_ca, up) = spawn_test_upstream(UPSTREAM_REPLY);
+        let ctx = TlsContext::new().unwrap();
+        let mut gateway =
+            HttpsGateway::new_test(&ctx, [127, 0, 0, 1], client_config_trusting(&up_ca));
+        gateway.check_hosts(checking(&["localhost"], None));
+
+        let wire = format!("VPOD-CONNECT localhost {port}\nGET / HTTP/1.0\r\n\r\n");
+        gateway.push_from_guest(wire.as_bytes());
+
+        let mut got = Vec::new();
+        for _ in 0..2000 {
+            drain(&mut gateway, &mut got);
+            if gateway.eof() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = up.join();
+
+        assert!(!gateway.failed());
+        assert!(
+            got.windows(5).any(|w| w == b"hello"),
+            "expected upstream reply, got {got:?}"
+        );
     }
 }
 

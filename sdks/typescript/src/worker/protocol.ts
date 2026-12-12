@@ -3,6 +3,7 @@ import type { ExecMode } from "../sandbox.js";
 import type { CoreModuleBytes } from "./component-imports.js";
 import type { EnvVar } from "../env.js";
 import type { SecretBinding } from "../secrets.js";
+import type { WireNetworkPolicy } from "../network.js";
 import type { MountEntry } from "../mounts.js";
 import type { WireTraceOptions } from "../trace.js";
 
@@ -64,6 +65,7 @@ export type WorkerCall =
           mounts: MountEntry[];
           env: EnvVar[];
           secrets: SecretBinding[];
+          network: WireNetworkPolicy;
       }
     | {
           kind: "session-exec";
@@ -92,6 +94,7 @@ export type WorkerCall =
           mounts: MountEntry[];
           env: EnvVar[];
           secrets: SecretBinding[];
+          network: WireNetworkPolicy;
       }
     | { kind: "trace-supported" }
     | { kind: "session-trace-start"; handle: bigint; options: WireTraceOptions }

@@ -239,6 +239,33 @@ export interface FetchableRequest {
     stripped: string[];
 }
 
+/**
+ * Whether a request's URL is on the origin its connection was opened to.
+ *
+ * Only an absolute-form target can name another one, and fetching it would let
+ * a guest reach a host the engine never checked against the network allow list.
+ */
+export function isConnectionOrigin(
+    url: string,
+    host: string,
+    port: number,
+    secure: boolean,
+): boolean {
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        return false;
+    }
+
+    const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+    return (
+        parsed.protocol === (secure ? "https:" : "http:") &&
+        parsed.hostname === host.toLowerCase() &&
+        Number(parsed.port || defaultPort) === port
+    );
+}
+
 export function toFetchable(
     request: ParsedRequest,
     host: string,

@@ -205,19 +205,50 @@ describe("fetch driver", () => {
         assert.match(wire, /Failed to fetch/);
     });
 
-    it("dials an absolute-form target at its own authority", async () => {
+    it("fetches an absolute-form target on the connection's own origin", async () => {
         const calls = stubFetch(() => jsonResponse("ok"));
         const driver = new FetchDriver();
         const connection = connect(driver);
 
         connection.send("VPOD-CONNECT pypi.org 443\n");
-        connection.send("GET https://files.pythonhosted.org/x HTTP/1.1\r\nHost: pypi.org\r\n\r\n");
+        connection.send("GET https://PyPI.org/simple/ HTTP/1.1\r\nHost: pypi.org\r\n\r\n");
 
         const wire = await connection.drainUntilFinished();
 
         assert.equal(calls.length, 1);
-        assert.equal(calls[0].url, "https://files.pythonhosted.org/x");
+        assert.equal(calls[0].url, "https://PyPI.org/simple/");
         assert.match(wire, /^HTTP\/1\.1 200/);
+    });
+
+    it("refuses an absolute-form target naming another host", async () => {
+        const calls = stubFetch(() => jsonResponse("leaked"));
+        const driver = new FetchDriver();
+        const connection = connect(driver);
+
+        connection.send("VPOD-CONNECT pypi.org 443\n");
+        connection.send("GET https://evil.example/x HTTP/1.1\r\nHost: pypi.org\r\n\r\n");
+
+        const wire = await connection.drainUntilFinished();
+
+        assert.equal(calls.length, 0, "the driver fetched a host the connection was not opened to");
+        assert.match(wire, /^HTTP\/1\.1 502/);
+        assert.match(wire, /reaches only the host it was opened to/);
+    });
+
+    it("refuses an absolute-form target on another scheme or port of the same host", async () => {
+        for (const target of ["http://pypi.org/x", "https://pypi.org:8443/x"]) {
+            const calls = stubFetch(() => jsonResponse("leaked"));
+            const driver = new FetchDriver();
+            const connection = connect(driver);
+
+            connection.send("VPOD-CONNECT pypi.org 443\n");
+            connection.send(`GET ${target} HTTP/1.1\r\nHost: pypi.org\r\n\r\n`);
+
+            const wire = await connection.drainUntilFinished();
+
+            assert.equal(calls.length, 0, `${target} was fetched`);
+            assert.match(wire, /^HTTP\/1\.1 502/);
+        }
     });
 
     it("rejects a connection that is not speaking the preamble", async () => {

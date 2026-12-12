@@ -40,7 +40,7 @@ def mock_component(request, monkeypatch):
         )
 
     def fake_session_start(
-        snapshot_path, command, prompt, mounts=None, env=None, secrets=None
+        snapshot_path, command, prompt, mounts=None, env=None, secrets=None, network=None
     ):
         session_counter["id"] += 1
         sid = session_counter["id"]
@@ -50,6 +50,7 @@ def mock_component(request, monkeypatch):
                 **{entry.name: entry.placeholder for entry in (secrets or [])},
             },
             "type": command,
+            "network_allow": None if network is None else network.allow,
         }
         return sid
 
@@ -162,4 +163,9 @@ def mock_component(request, monkeypatch):
         lambda path, snap=None, mounts=None, **kwargs: (store, exports),
     )
 
-    return {"exports": exports, "stdin_writes": stdin_writes, "traced_sessions": traced_sessions}
+    return {
+        "exports": exports,
+        "stdin_writes": stdin_writes,
+        "traced_sessions": traced_sessions,
+        "sessions": sessions,
+    }

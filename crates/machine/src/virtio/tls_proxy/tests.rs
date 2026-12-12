@@ -9,6 +9,7 @@ use std::net::TcpListener;
 use std::thread;
 
 use crate::trace::{TraceOptions, Tracer};
+use crate::virtio::network_policy::{HostCheck, NetworkPolicy};
 
 const UPSTREAM_REPLY: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 
@@ -1078,5 +1079,61 @@ fn a_traced_header_holds_the_stand_in_and_never_the_credential() {
     assert!(
         drained.contains("vpod-secret-key-a1b2c3d4"),
         "the trace recorded neither the stand-in nor anything else useful: {drained}"
+    );
+}
+
+fn guest_client_hello(server_name: &str) -> Vec<u8> {
+    let mut client = ClientConnection::new(
+        client_config_trusting(CA_CERT_PEM),
+        ServerName::try_from(server_name.to_string()).unwrap(),
+    )
+    .unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    hello
+}
+
+fn proxy_allowing(hosts: &[&str], tracer: Option<Tracer>) -> TlsProxy {
+    let policy =
+        NetworkPolicy::from_allow_list(Some(hosts.iter().map(|host| host.to_string()).collect()))
+            .unwrap();
+    let ctx = TlsContext::new().unwrap();
+    let mut proxy = TlsProxy::with_timing(&ctx, [127, 0, 0, 1], None).unwrap();
+    proxy.check_hosts(HostCheck::new(policy, tracer));
+    proxy
+}
+
+#[test]
+fn a_server_name_off_the_allow_list_gets_no_server_hello() {
+    let tracer = Tracer::new(TraceOptions::default());
+    let mut proxy = proxy_allowing(&["pypi.org"], Some(tracer.clone()));
+
+    proxy.push_from_guest(&guest_client_hello("evil.example"));
+
+    assert!(proxy.failed(), "the refused name was not failed");
+    let mut buf = [0u8; 4096];
+    assert_eq!(
+        proxy.pull_to_guest(&mut buf),
+        None,
+        "the guest was answered for a refused name"
+    );
+
+    let event: serde_json::Value = serde_json::from_slice(&tracer.drain(usize::MAX)).unwrap();
+    assert_eq!(event["kind"], "net.blocked");
+    assert_eq!(event["stage"], "https");
+    assert_eq!(event["host"], "evil.example");
+}
+
+#[test]
+fn a_server_name_on_the_allow_list_is_answered() {
+    let mut proxy = proxy_allowing(&["*.pypi.org"], None);
+
+    proxy.push_from_guest(&guest_client_hello("files.pypi.org"));
+
+    assert!(!proxy.failed());
+    let mut buf = [0u8; 16384];
+    assert!(
+        proxy.pull_to_guest(&mut buf).is_some(),
+        "an allowed name got no ServerHello"
     );
 }

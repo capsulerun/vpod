@@ -27,6 +27,7 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use x509_cert::time::{Time, Validity};
 
+use super::network_policy::HostCheck;
 use super::secrets::{SecretBinding, Substitution};
 use super::upstream::{Upstream, UpstreamMode, UpstreamStatus};
 use crate::trace::HttpObserver;
@@ -243,6 +244,8 @@ pub struct TlsProxy {
     http: Option<HttpObserver>,
     secrets: Vec<SecretBinding>,
     substitution: Option<Substitution>,
+    host_check: HostCheck,
+    host_admitted: bool,
 }
 
 pub(crate) struct Timing {
@@ -316,11 +319,17 @@ impl TlsProxy {
             http: None,
             secrets: Vec::new(),
             substitution: None,
+            host_check: HostCheck::default(),
+            host_admitted: false,
         })
     }
 
     pub(crate) fn carry_secrets(&mut self, secrets: Vec<SecretBinding>) {
         self.secrets = secrets;
+    }
+
+    pub(crate) fn check_hosts(&mut self, host_check: HostCheck) {
+        self.host_check = host_check;
     }
 
     pub(crate) fn observe_http(&mut self, http: HttpObserver) {
@@ -381,6 +390,16 @@ impl TlsProxy {
             log::warn!("tls_proxy: guest-side handshake failed: {e}");
             self.failed = true;
             return;
+        }
+
+        if !self.host_admitted
+            && let Some(sni) = self.server.server_name()
+        {
+            if !self.host_check.admits(sni, self.dst_ip, self.upstream_port) {
+                self.failed = true;
+                return;
+            }
+            self.host_admitted = true;
         }
 
         if let Some(t) = &mut self.timing
@@ -608,6 +627,8 @@ impl TlsProxy {
             http: None,
             secrets: Vec::new(),
             substitution: None,
+            host_check: HostCheck::default(),
+            host_admitted: false,
         }
     }
 }

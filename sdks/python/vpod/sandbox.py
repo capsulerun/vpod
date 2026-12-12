@@ -80,6 +80,51 @@ def _secret_entries(secrets: list[dict]) -> list:
     return entries
 
 
+def _parse_network(network) -> Optional[list[str]]:
+    """Which hosts the guest may reach.
+
+    None lets it reach any host. A list, even an empty one, lets it reach only
+    the hosts on it, so `False` and `{"allow": []}` are the same thing.
+    """
+    if network is None or network is True:
+        return None
+    if network is False:
+        return []
+    if not isinstance(network, dict):
+        raise TypeError(f"network must be a bool or a dict with 'allow', got {network!r}")
+
+    unknown = sorted(set(network) - {"allow"})
+    if unknown:
+        raise ValueError(f"network has unknown keys {unknown}; the only one is 'allow'")
+
+    allow = network.get("allow")
+    if allow is None:
+        return None
+    if isinstance(allow, str):
+        allow = [allow]
+    if not isinstance(allow, (list, tuple)):
+        raise TypeError(f"network 'allow' must be a list of hosts, got {allow!r}")
+
+    return [_normalize_allow_entry(entry) for entry in allow]
+
+
+def _normalize_allow_entry(entry) -> str:
+    host = entry.lower().removesuffix(".") if isinstance(entry, str) else ""
+
+    if not _ALLOW_ENTRY.fullmatch(host) or len(host) > _MAX_HOST_LENGTH:
+        raise ValueError(
+            f"network allow entry {entry!r} is not a host name: use \"example.com\", "
+            f"\"*.example.com\" or an IPv4 address, without a scheme, port or path"
+        )
+    return host
+
+
+def _network_entry(allow: Optional[list[str]]):
+    entry = object.__new__(type("NetworkPolicy", (), {}))
+    object.__setattr__(entry, "allow", None if allow is None else list(allow))
+    return entry
+
+
 def _parse_env(env: dict[str, str]) -> dict[str, str]:
     """The guest receives these as a shell `export`, so a name that is not a
     plain identifier could carry arbitrary shell along with it."""
@@ -127,6 +172,9 @@ def _parse_mounts(mounts: dict[str, str]) -> list[dict]:
     return result
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_HOST_LABEL = r"[a-z0-9_-]{1,63}"
+_ALLOW_ENTRY = re.compile(rf"(\*\.)?{_HOST_LABEL}(\.{_HOST_LABEL})*")
+_MAX_HOST_LENGTH = 253
 
 _DEFAULT_SHELL = "/bin/sh"
 _DEFAULT_PROMPT = "# "
@@ -144,9 +192,11 @@ class Sandbox:
         api_key: str | None = None,
         engine: str = "auto",
         trace=None,
+        network: bool | dict | None = None,
     ):
         if engine not in engines.ENGINE_MODES:
             raise ValueError(f"engine must be one of {engines.ENGINE_MODES}, got {engine!r}")
+        self._network_allow = _parse_network(network)
         self.trace = TraceRecorder(
             trace_options(trace), lambda: (self._exports, self._shell_session_id)
         )
@@ -225,6 +275,7 @@ class Sandbox:
         api_key: str | None = None,
         engine: str = "auto",
         trace=None,
+        network: bool | dict | None = None,
     ) -> "Sandbox":
         return cls(
             snapshot,
@@ -235,6 +286,7 @@ class Sandbox:
             api_key=api_key,
             engine=engine,
             trace=trace,
+            network=network,
         )
 
     @property
@@ -258,6 +310,9 @@ class Sandbox:
     def _secret_entries(self) -> list:
         return _secret_entries(self._secrets)
 
+    def _network_entry(self):
+        return _network_entry(self._network_allow)
+
     def _get_shell_session_id(self) -> int:
         self._maybe_upgrade_engine()
         if self._shell_session_id is None:
@@ -268,6 +323,7 @@ class Sandbox:
                 self._mount_entries(),
                 self._env_entries(),
                 self._secret_entries(),
+                self._network_entry(),
             )
             self._shell_session_id = int(_unwrap_result(result))
             self.trace._start(self._exports, self._shell_session_id)
@@ -305,7 +361,7 @@ class Sandbox:
                     result = exports["session-resume"](
                         self._snapshot_path, delta_rel, _DEFAULT_SHELL,
                         _DEFAULT_PROMPT, self._mount_entries(), self._env_entries(),
-                        self._secret_entries(),
+                        self._secret_entries(), self._network_entry(),
                     )
                     self._shell_session_id = int(_unwrap_result(result))
                     self.trace._start(exports, self._shell_session_id)
@@ -373,6 +429,7 @@ class Sandbox:
             "mounts": self._mounts,
             "state": "SUSPENDED",
             "engine": self._image_engine,
+            "network_allow": self._network_allow,
         }))
 
         self._shell_session_id = None
@@ -387,12 +444,18 @@ class Sandbox:
         env: dict[str, str] | None = None,
         secrets: dict[str, dict] | None = None,
         trace=None,
+        network: bool | dict | None = None,
     ) -> "Sandbox":
         resumed_env = _parse_env(env) if env else {}
         resumed_secrets = _parse_secrets(secrets) if secrets else []
         options = trace_options(trace)
         instance_dir = INSTANCES_DIR / instance_id
         meta = json.loads((instance_dir / "meta.json").read_text())
+        # Kept from suspend unless replaced, so a restricted sandbox never
+        # comes back open because the caller left the argument out.
+        resumed_network_allow = (
+            meta.get("network_allow") if network is None else _parse_network(network)
+        )
         delta_rel = f"instances/{instance_id}/delta.bin"
 
 
@@ -460,11 +523,13 @@ class Sandbox:
             mount_entries,
             _env_entries(resumed_env),
             _secret_entries(resumed_secrets),
+            _network_entry(resumed_network_allow),
         )
         session_id = int(_unwrap_result(result))
 
         instance._env = resumed_env
         instance._secrets = resumed_secrets
+        instance._network_allow = resumed_network_allow
         instance._snapshot_path = snap_rel
         instance._snapshot_file = snapshot_path
         instance._tier = tier

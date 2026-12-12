@@ -11,6 +11,7 @@ use crate::virtio::blk::VirtioBlk;
 use crate::virtio::console::VirtioConsole;
 use crate::virtio::fs::{Mount, VirtioFs};
 use crate::virtio::net::VirtioNet;
+use crate::virtio::network_policy::NetworkPolicy;
 use crate::virtio::secrets::SecretBinding;
 use crate::virtio::slirp::SlirpBackend;
 
@@ -74,11 +75,11 @@ impl MachineBus {
     }
 
     pub fn attach_net(&mut self) {
-        self.attach_net_with_secrets(Vec::new());
+        self.attach_net_with(Vec::new(), NetworkPolicy::unrestricted());
     }
 
-    pub fn attach_net_with_secrets(&mut self, secrets: Vec<SecretBinding>) {
-        let backend = SlirpBackend::with_secrets(GUEST_MAC, secrets);
+    pub fn attach_net_with(&mut self, secrets: Vec<SecretBinding>, policy: NetworkPolicy) {
+        let backend = SlirpBackend::configured(GUEST_MAC, secrets, policy);
         self.net = Some(VirtioNet::new(backend, GUEST_MAC));
     }
 

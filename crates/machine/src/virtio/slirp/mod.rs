@@ -6,7 +6,7 @@ mod frames;
 mod tcp;
 mod udp;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use dns::DnsPending;
 use frames::{
@@ -17,6 +17,7 @@ use tcp::{TcpConn, TcpKey, TcpState};
 use udp::{UdpConn, UdpKey};
 
 use super::net::NetworkBackend;
+use super::network_policy::NetworkPolicy;
 use super::secrets::SecretBinding;
 use super::tls_proxy::TlsContext;
 use crate::trace::Tracer;
@@ -31,14 +32,20 @@ pub struct SlirpBackend {
     tls: Option<TlsContext>,
     tracer: Option<Tracer>,
     secrets: Vec<SecretBinding>,
+    policy: NetworkPolicy,
+    resolved_addresses: HashSet<[u8; 4]>,
 }
 
 impl SlirpBackend {
     pub fn new(guest_mac: [u8; 6]) -> Self {
-        Self::with_secrets(guest_mac, Vec::new())
+        Self::configured(guest_mac, Vec::new(), NetworkPolicy::unrestricted())
     }
 
-    pub fn with_secrets(guest_mac: [u8; 6], secrets: Vec<SecretBinding>) -> Self {
+    pub fn configured(
+        guest_mac: [u8; 6],
+        secrets: Vec<SecretBinding>,
+        policy: NetworkPolicy,
+    ) -> Self {
         let tls = match TlsContext::new() {
             Ok(ctx) => Some(ctx),
             Err(e) => {
@@ -57,12 +64,20 @@ impl SlirpBackend {
             tls,
             tracer: None,
             secrets,
+            policy,
+            resolved_addresses: HashSet::new(),
         }
     }
 
     /// Connections opened from here on are traced; open ones are not.
     pub fn set_tracer(&mut self, tracer: Option<Tracer>) {
         self.tracer = tracer;
+    }
+
+    fn allows_address(&self, address: [u8; 4]) -> bool {
+        !self.policy.is_restricted()
+            || self.resolved_addresses.contains(&address)
+            || self.policy.allows_address_literal(address)
     }
 
     fn handle_ip(&mut self, frame: &[u8]) {
@@ -187,7 +202,9 @@ impl NetworkBackend for SlirpBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::frames::{ACK, Endpoints, FIN, GUEST_IP, RST, SYN, make_tcp_frame};
+    use super::frames::{
+        ACK, Endpoints, FIN, GUEST_IP, RST, SYN, make_tcp_frame, make_udp_payload,
+    };
     use super::*;
     use crate::trace::TraceOptions;
     use std::io::{Read, Write};
@@ -434,6 +451,171 @@ mod tests {
         assert_eq!(captured["encoding"], "utf8");
         assert_eq!(captured["truncated"], false);
         assert_eq!(captured["content"], body);
+    }
+
+    fn allowing(hosts: &[&str]) -> NetworkPolicy {
+        NetworkPolicy::from_allow_list(Some(hosts.iter().map(|host| host.to_string()).collect()))
+            .unwrap()
+    }
+
+    fn dns_query_frame(name: &str, src_port: u16) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&1u16.to_be_bytes()); // A
+        query.extend_from_slice(&1u16.to_be_bytes()); // class IN
+
+        let udp = make_udp_payload(src_port, 53, &query);
+        make_ip_frame(&HOST_MAC, &GUEST_IP, &GW_IP, IP_PROTO_UDP, &udp)
+    }
+
+    /// The rcode and the A records of the DNS reply sitting in a frame to the guest.
+    fn dns_answer(frame: &[u8]) -> (u8, Vec<[u8; 4]>) {
+        let dns = &frame[14 + 20 + 8..];
+        let rcode = dns[3] & 0x0F;
+        let answer_count = u16::from_be_bytes([dns[6], dns[7]]) as usize;
+        let addresses = (0..answer_count)
+            .map(|index| {
+                let end = dns.len() - (answer_count - 1 - index) * 16;
+                dns[end - 4..end].try_into().unwrap()
+            })
+            .collect();
+        (rcode, addresses)
+    }
+
+    fn was_reset(slirp: &mut SlirpBackend) -> bool {
+        std::iter::from_fn(|| slirp.recv())
+            .any(|frame| frame.len() > FLAGS_OFFSET && frame[FLAGS_OFFSET] & RST != 0)
+    }
+
+    fn blocked_events(tracer: &Tracer) -> Vec<serde_json::Value> {
+        String::from_utf8(tracer.drain(usize::MAX))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["kind"] == "net.blocked")
+            .collect()
+    }
+
+    #[test]
+    fn a_restricted_guest_reaches_only_addresses_an_allowed_name_resolved_to() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let guest_mac = [0x02, 0, 0, 0, 0, 0x1b];
+        let mut slirp = SlirpBackend::configured(guest_mac, Vec::new(), allowing(&["localhost"]));
+        let ends = from_guest(guest_mac, [127, 0, 0, 1], 45010, port);
+
+        slirp.send(&make_tcp_frame(&ends, 7000, 0, SYN, &[]));
+        assert!(
+            was_reset(&mut slirp),
+            "an unresolved address was not refused"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "the refused connection still reached the host"
+        );
+
+        slirp.send(&dns_query_frame("localhost", 5353));
+        let reply = slirp.recv().expect("no DNS reply");
+        let (rcode, addresses) = dns_answer(&reply);
+        assert_eq!(rcode, 0);
+        assert!(
+            addresses.contains(&[127, 0, 0, 1]),
+            "localhost resolved to {addresses:?}"
+        );
+
+        listener.set_nonblocking(false).unwrap();
+        let (_upstream, _) = connect(&mut slirp, &listener, &ends, 8000);
+    }
+
+    #[test]
+    fn a_name_off_the_list_is_answered_nxdomain_and_recorded() {
+        let mut slirp = SlirpBackend::configured(
+            [0x02, 0, 0, 0, 0, 0x1c],
+            Vec::new(),
+            allowing(&["pypi.org"]),
+        );
+        let tracer = Tracer::new(TraceOptions::default());
+        slirp.set_tracer(Some(tracer.clone()));
+
+        slirp.send(&dns_query_frame("exfiltrate.evil.example", 5354));
+        let reply = slirp.recv().expect("no DNS reply");
+        let (rcode, addresses) = dns_answer(&reply);
+
+        assert_eq!(rcode, 3, "expected NXDOMAIN");
+        assert!(addresses.is_empty());
+
+        let blocked = blocked_events(&tracer);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["stage"], "dns");
+        assert_eq!(blocked[0]["host"], "exfiltrate.evil.example");
+    }
+
+    #[test]
+    fn an_empty_list_refuses_every_lookup() {
+        let mut slirp =
+            SlirpBackend::configured([0x02, 0, 0, 0, 0, 0x1d], Vec::new(), allowing(&[]));
+
+        slirp.send(&dns_query_frame("localhost", 5355));
+        let (rcode, addresses) = dns_answer(&slirp.recv().expect("no DNS reply"));
+
+        assert_eq!(rcode, 3);
+        assert!(addresses.is_empty());
+    }
+
+    #[test]
+    fn an_address_on_the_list_needs_no_lookup() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let guest_mac = [0x02, 0, 0, 0, 0, 0x1e];
+        let mut slirp = SlirpBackend::configured(guest_mac, Vec::new(), allowing(&["127.0.0.1"]));
+        let ends = from_guest(guest_mac, [127, 0, 0, 1], 45011, port);
+
+        let (_upstream, _) = connect(&mut slirp, &listener, &ends, 9000);
+    }
+
+    #[test]
+    fn a_datagram_to_an_unresolved_address_is_dropped_and_recorded() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+
+        let mut slirp = SlirpBackend::configured(
+            [0x02, 0, 0, 0, 0, 0x1f],
+            Vec::new(),
+            allowing(&["pypi.org"]),
+        );
+        let tracer = Tracer::new(TraceOptions::default());
+        slirp.set_tracer(Some(tracer.clone()));
+
+        let udp = make_udp_payload(40000, port, b"ping");
+        slirp.send(&make_ip_frame(
+            &HOST_MAC,
+            &GUEST_IP,
+            &[127, 0, 0, 1],
+            IP_PROTO_UDP,
+            &udp,
+        ));
+
+        let mut buf = [0u8; 16];
+        assert!(
+            receiver.recv(&mut buf).is_err(),
+            "the datagram left the sandbox"
+        );
+
+        let blocked = blocked_events(&tracer);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0]["stage"], "udp");
+        assert_eq!(blocked[0]["address"], "127.0.0.1");
+        assert_eq!(blocked[0]["port"], port);
     }
 
     #[test]

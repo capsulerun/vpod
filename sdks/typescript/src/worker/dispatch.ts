@@ -16,6 +16,7 @@ import type { DriverCommand } from "../net/driver-protocol.js";
 import type { ExecutionResult, WorkerCall } from "./protocol.js";
 import type { EnvVar } from "../env.js";
 import type { SecretBinding } from "../secrets.js";
+import type { WireNetworkPolicy } from "../network.js";
 import { MOUNTS_NEED_A_HOST, type MountEntry } from "../mounts.js";
 import type { WireTraceOptions } from "../trace.js";
 
@@ -40,6 +41,7 @@ export interface Executor {
         mounts: never[],
         env: EnvVar[],
         secrets: SecretBinding[],
+        network: WireNetworkPolicy,
     ): bigint;
     sessionExec(
         handle: bigint,
@@ -65,6 +67,7 @@ export interface Executor {
         mounts: never[],
         env: EnvVar[],
         secrets: SecretBinding[],
+        network: WireNetworkPolicy,
     ): bigint;
     sessionTraceStart?(handle: bigint, options: WireTraceOptions): void;
     sessionTraceDrain?(handle: bigint, maxBytes: number): string;
@@ -208,6 +211,7 @@ export class Dispatcher {
                         [],
                         call.env,
                         call.secrets,
+                        call.network,
                     );
                 } catch (thrown: unknown) {
                     throw await this.#explainRejectedSnapshot(call.snapshotPath, thrown);
@@ -269,6 +273,7 @@ export class Dispatcher {
                         [],
                         call.env,
                         call.secrets,
+                        call.network,
                     );
                 } finally {
                     removeGuestFile(path);

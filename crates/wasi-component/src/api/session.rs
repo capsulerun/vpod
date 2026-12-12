@@ -11,6 +11,7 @@ use crate::vm;
 
 use machine::machine_bus::MachineBus;
 use machine::trace::{DEFAULT_BUFFER_BYTES, TraceOptions};
+use machine::virtio::network_policy::NetworkPolicy;
 use machine::virtio::secrets::SecretBinding;
 use riscv_core::Hart;
 
@@ -517,6 +518,7 @@ impl SessionManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_session(
         &self,
         snapshot_path: String,
@@ -525,6 +527,7 @@ impl SessionManager {
         mount_args: Vec<vm::MountArg>,
         env: Vec<(String, String)>,
         secrets: Vec<SecretBinding>,
+        network_policy: NetworkPolicy,
     ) -> Result<u64, String> {
         self.ensure_base(&snapshot_path)?;
 
@@ -533,8 +536,14 @@ impl SessionManager {
         let flags = cached.flags;
         let ram_size = cached.base.ram_size();
 
-        let (mut bus, mut hart) =
-            vm::_bus_from_base(&cached.base, ram_size, &mount_args, true, secrets);
+        let (mut bus, mut hart) = vm::_bus_from_base(
+            &cached.base,
+            ram_size,
+            &mount_args,
+            true,
+            secrets,
+            network_policy,
+        );
 
         machine::snapshot::restore_devices(
             &mut bus,
@@ -910,14 +919,21 @@ impl SessionManager {
         mount_args: Vec<vm::MountArg>,
         env: Vec<(String, String)>,
         secrets: Vec<SecretBinding>,
+        network_policy: NetworkPolicy,
     ) -> Result<u64, String> {
         self.ensure_base(&snapshot_path)?;
 
         let cache = self.base_cache.borrow();
         let cached = cache.as_ref().unwrap();
         let ram_size = cached.base.ram_size();
-        let (mut bus, mut hart) =
-            vm::_bus_from_base(&cached.base, ram_size, &mount_args, true, secrets);
+        let (mut bus, mut hart) = vm::_bus_from_base(
+            &cached.base,
+            ram_size,
+            &mount_args,
+            true,
+            secrets,
+            network_policy,
+        );
         drop(cache);
 
         let meta_len_offset = delta.len() - 4;
